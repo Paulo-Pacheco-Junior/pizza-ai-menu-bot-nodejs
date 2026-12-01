@@ -1,5 +1,5 @@
 import { ChatSession } from "@google/generative-ai";
-import { OrderState, createChat } from "./chatService";
+import { OrderState, createChat, getCachedMenu } from "./chatService";
 
 export interface SessionData {
   sessionId: string;
@@ -19,18 +19,29 @@ class SessionManager {
     }, 5 * 60 * 1000);
   }
 
-  public getOrCreateSession(sessionId: string, apiKey: string): SessionData {
+  public async getOrCreateSession(
+    sessionId: string,
+    apiKey: string,
+    initialState?: () => Promise<OrderState>
+  ): Promise<SessionData> {
     let session = this.sessions.get(sessionId);
 
     if (!session) {
+      const menuItems = await getCachedMenu();
+      // Re-checa após await: outra chamada concorrente pode ter criado a sessão.
+      session = this.sessions.get(sessionId);
+      if (session) {
+        session.lastActive = Date.now();
+        return session;
+      }
+      // Reidrata o estado do funil a partir do banco, se fornecido.
+      const orderState: OrderState = initialState
+        ? await initialState()
+        : { hasPizza: false, hasBeverage: false, hasDessert: false };
       session = {
         sessionId,
-        chat: createChat(apiKey),
-        orderState: {
-          hasPizza: false,
-          hasBeverage: false,
-          hasDessert: false,
-        },
+        chat: createChat(apiKey, menuItems),
+        orderState,
         lastActive: Date.now(),
       };
       this.sessions.set(sessionId, session);

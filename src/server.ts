@@ -6,6 +6,7 @@ import http from "http";
 import { Server as SocketIOServer } from "socket.io";
 import app from "./app";
 import { setupSocket } from "./sockets/socketHandler";
+import { registerCartEvents } from "./services/cartEvents";
 
 const server = http.createServer(app);
 
@@ -14,6 +15,7 @@ const io = new SocketIOServer(server, {
 });
 
 setupSocket(io, env.GEMINI_API_KEY!);
+registerCartEvents(io);
 
 const PORT = process.env.PORT || 3333;
 

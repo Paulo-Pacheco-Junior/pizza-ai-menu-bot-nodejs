@@ -1,9 +1,15 @@
 import { Server, Socket } from "socket.io";
 import { Sender } from "@prisma/client";
 import { getMessagesBySessionId, saveMessage } from "@/services/messageService";
-import { handleCustomResponse } from "../services/chatService";
+import {
+  handleCustomResponse,
+  getCachedMenu,
+  responseMentionsOnlyMenu,
+  VALIDATION_FALLBACK_MESSAGE,
+} from "../services/chatService";
 import { sessionManager } from "../services/sessionManager";
 import { idempotencyService } from "../services/idempotencyService";
+import { funnelRepository, loadOrderStateFromDb } from "../services/orderFunnelRepository";
 
 interface MessagePayload {
   messageId?: string;
@@ -11,7 +17,9 @@ interface MessagePayload {
   sessionId?: string;
 }
 
-const RESPONSE_TIMEOUT_MS = 20_000;
+const RESPONSE_TIMEOUT_MS = 25_000; // < timeout do cliente (30s);
+const FALLBACK_MESSAGE =
+  "Desculpe, estou com uma demora para responder. Pode repetir sua mensagem, por favor?";
 
 async function withTimeout<T>(
   operation: Promise<T>,
@@ -38,17 +46,19 @@ async function withTimeout<T>(
 type MessageAck = (error: Error | null, response?: string) => void;
 
 export function setupSocket(io: Server, geminiApiKey: string) {
-  io.on("connection", async (socket: Socket) => {
+  io.on("connection", (socket: Socket) => {
     const handshakeSessionId =
       (socket.handshake.auth?.sessionId as string) || socket.id;
+    // Sala por sessão: recebe `cart:updated` da própria sessão.
+    void socket.join(handshakeSessionId);
 
-    // Hidrata o cliente com o histórico prévio da sessão caso exista
-    if (handshakeSessionId) {
-      const history = await getMessagesBySessionId(handshakeSessionId);
-      if (history.length > 0) {
-        socket.emit("history", history);
-      }
-    }
+    // Hidrata o cliente com o histórico prévio sem bloquear o registro do handler
+    // de "message" (antes, um await aqui atrasava/impedia o handler de existir).
+    void getMessagesBySessionId(handshakeSessionId)
+      .then((history) => {
+        if (history.length > 0) socket.emit("history", history);
+      })
+      .catch((error) => console.error("[Socket] Falha ao carregar histórico:", error));
 
     socket.on(
       "message",
@@ -94,49 +104,76 @@ export function setupSocket(io: Server, geminiApiKey: string) {
           return reply(idempotencyService.getResponse(messageId)!);
         }
 
-        // 2. DEDUPLICAÇÃO EM VOO: Se já está sendo processada, ignora reenvio duplicado
+        // 2. DEDUPLICAÇÃO EM VOO: reenvio durante processamento espera o resultado
+        // da execução original (que continua mesmo após timeout) em vez de ser ignorado.
         if (messageId && !idempotencyService.startProcessing(messageId)) {
-          return;
+          const deadline = Date.now() + RESPONSE_TIMEOUT_MS;
+          while (Date.now() < deadline) {
+            if (idempotencyService.isProcessed(messageId)) {
+              return reply(idempotencyService.getResponse(messageId)!);
+            }
+            if (!idempotencyService.isInFlight(messageId)) break;
+            await new Promise((r) => setTimeout(r, 250));
+          }
+          if (idempotencyService.isProcessed(messageId)) {
+            return reply(idempotencyService.getResponse(messageId)!);
+          }
+          return replyError(new Error("Falha ao gerar resposta do assistente."));
         }
 
-        const session = sessionManager.getOrCreateSession(currentSessionId, geminiApiKey);
+        const session = await sessionManager.getOrCreateSession(
+          currentSessionId,
+          geminiApiKey,
+          () => loadOrderStateFromDb(funnelRepository, currentSessionId)
+        );
 
         void saveMessage(content, Sender.user, currentSessionId).catch((error) => {
           console.error("[MessageService] Falha ao salvar mensagem:", error);
         });
 
+        // Executa sem timeout próprio: se o Gemini demorar mais que o deadline do
+        // cliente, a resposta ainda é salva e cacheada para o reenvio com o mesmo messageId.
+        const work = (async () => {
+          try {
+            const customResponse = await handleCustomResponse(content, session.orderState, {
+              sessionId: currentSessionId,
+              repository: funnelRepository,
+            });
+            let botResponse: string;
+            if (customResponse) {
+              botResponse = customResponse;
+            } else {
+              const raw = (await session.chat.sendMessage(content)).response.text();
+              const menu = await getCachedMenu();
+              botResponse = responseMentionsOnlyMenu(raw, menu)
+                ? raw
+                : VALIDATION_FALLBACK_MESSAGE;
+            }
+
+            if (messageId) idempotencyService.finishProcessing(messageId, botResponse);
+
+            void saveMessage(botResponse, Sender.bot, currentSessionId).catch((error) => {
+              console.error("[MessageService] Falha ao salvar resposta:", error);
+            });
+            return botResponse;
+          } catch (error) {
+            if (messageId) idempotencyService.cancelProcessing(messageId);
+            throw error;
+          }
+        })();
+
         try {
-          const customResponse = await withTimeout(
-            handleCustomResponse(content, session.orderState),
-            "O processamento do seu pedido demorou mais que o esperado. Por favor, tente novamente."
-          );
-
-          let botResponse: string;
-          if (customResponse) {
-            botResponse = customResponse;
-          } else {
-            const result = await withTimeout(
-              session.chat.sendMessage(content),
+          reply(
+            await withTimeout(
+              work,
               "O atendimento demorou para responder. Por favor, tente novamente."
-            );
-            botResponse = result.response.text();
-          }
-
-          if (messageId) {
-            idempotencyService.finishProcessing(messageId, botResponse);
-          }
-
-          void saveMessage(botResponse, Sender.bot, currentSessionId).catch((error) => {
-            console.error("[MessageService] Falha ao salvar resposta:", error);
-          });
-
-          reply(botResponse);
+            )
+          );
         } catch (error) {
-          if (messageId) {
-            idempotencyService.cancelProcessing(messageId);
-          }
+          work.catch(() => undefined);
           console.error("[Gemini] Erro ao gerar resposta:", error);
-          replyError(new Error("Falha ao gerar resposta do assistente."));
+          // Fallback fixo: o cliente recebe uma resposta normal, sem spinner infinito.
+          reply(FALLBACK_MESSAGE);
         }
       }
     );

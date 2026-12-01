@@ -1,4 +1,5 @@
 import { prisma } from "../prisma/client";
+import { notifyCartUpdated } from "./cartEvents";
 
 function normalizeOption(value?: string | null): string {
   return value?.trim().toLocaleLowerCase("pt-BR") ?? "";
@@ -43,6 +44,21 @@ export class OrderService {
     }
 
     return order;
+  }
+
+  /** Último pedido CONFIRMED da sessão (com itens), ou null. */
+  async getLastConfirmedOrder(sessionId: string) {
+    return prisma.order.findFirst({
+      where: { sessionId, status: "CONFIRMED" },
+      orderBy: { updatedAt: "desc" },
+      include: {
+        items: {
+          include: {
+            menuItem: true,
+          },
+        },
+      },
+    });
   }
 
   async addItemToCart(
@@ -126,7 +142,9 @@ export class OrderService {
       });
     }
 
-    return this.recalculateOrderTotals(order.id);
+    const updated = await this.recalculateOrderTotals(order.id);
+    notifyCartUpdated(order.sessionId);
+    return updated;
   }
 
   async removeItemFromCart(sessionId: string, orderItemId: string) {
@@ -138,7 +156,9 @@ export class OrderService {
       },
     });
 
-    return this.recalculateOrderTotals(order.id);
+    const updated = await this.recalculateOrderTotals(order.id);
+    notifyCartUpdated(order.sessionId);
+    return updated;
   }
 
   async updateItemQuantity(
@@ -170,7 +190,9 @@ export class OrderService {
       },
     });
 
-    return this.recalculateOrderTotals(order.id);
+    const updated = await this.recalculateOrderTotals(order.id);
+    notifyCartUpdated(order.sessionId);
+    return updated;
   }
 
   async recalculateOrderTotals(orderId: string) {
@@ -243,7 +265,7 @@ export class OrderService {
       throw new Error("O carrinho está vazio.");
     }
 
-    return prisma.order.update({
+    const confirmed = await prisma.order.update({
       where: { id: order.id },
       data: { status: "CONFIRMED" },
       include: {
@@ -254,6 +276,8 @@ export class OrderService {
         },
       },
     });
+    notifyCartUpdated(sessionId);
+    return confirmed;
   }
 }
 

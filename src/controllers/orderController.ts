@@ -15,7 +15,9 @@ export class OrderController {
 
     try {
       const cart = await orderService.getOrCreateCart(sessionId);
-      return res.json(cart);
+      // Campo aditivo: último pedido já enviado ao forno (ou null).
+      const lastConfirmed = await orderService.getLastConfirmedOrder(sessionId);
+      return res.json({ ...cart, lastConfirmed });
     } catch (error: any) {
       return res.status(500).json({ error: error.message });
     }
